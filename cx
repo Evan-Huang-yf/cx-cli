@@ -6,7 +6,8 @@
 # 作者: hyf
 #
 # 设计要点（重要）：
-#   Codex 的 /resume 会话列表按 threads.model_provider 过滤（官方硬编码，无开关）。
+#   Codex 0.146.0 的 /resume picker 实测会按 threads.model_provider 过滤，
+#   当前公开配置没有跨 provider 展示的开关。
 #   本工具将 model_provider 恒定为 "cx"，切换中转站时只改 base_url 与 key，
 #   provider id 永不变动 —— 保证任何中转站下全部历史会话都能 resume。
 
@@ -174,30 +175,269 @@ PYEOF
     chmod 600 "$ENV_FILE" 2>/dev/null || true
 }
 
-# 把历史会话统一到恒定 provider，保证 /resume 全部可见
+# 把持久化 rollout 与 SQLite 索引同时统一到目标 provider。
+# 只改 SQLite 会被 Codex 下次扫描 JSONL 时还原，因此两者必须同步。
 _normalize_history() {
-    [ -f "$CODEX_STATE" ] || return 0
+    local target="${1:-$CX_PROVIDER}"
+    local quiet="${2:-false}"
     command -v python3 >/dev/null 2>&1 || return 0
-    CX_STATE="$CODEX_STATE" CX_PROV="$CX_PROVIDER" python3 << 'PYEOF' 2>/dev/null || true
-import os, sqlite3
-con = sqlite3.connect(os.environ['CX_STATE'], timeout=15)
-con.execute('PRAGMA busy_timeout=15000')
-n = con.execute('UPDATE threads SET model_provider=? WHERE model_provider<>?',
-                (os.environ['CX_PROV'],)*2).rowcount
-con.commit(); con.close()
-if n:
-    print(f'  已归一 {n} 条历史会话到 provider=cx')
+    if ! [[ "$target" =~ ^[A-Za-z0-9_-]+$ ]]; then
+        echo -e "${RED}非法 provider id: $target${NC}"; return 1
+    fi
+
+    CX_HOME_DIR="$CODEX_HOME" CX_STATE="$CODEX_STATE" CX_PROV="$target" \
+    CX_HISTORY_BACKUPS="$PROFILES_DIR/history-provider-backups" CX_QUIET="$quiet" \
+    CX_ANY_CODEX_RUNNING="$(_running_codex_pids)" \
+    python3 << 'PYEOF'
+import datetime
+import json
+import os
+import sqlite3
+import tempfile
+from pathlib import Path
+
+home = Path(os.environ['CX_HOME_DIR']).resolve()
+state = Path(os.environ['CX_STATE'])
+target = os.environ['CX_PROV']
+quiet = os.environ.get('CX_QUIET') == 'true'
+backup_root = Path(os.environ['CX_HISTORY_BACKUPS'])
+any_codex_running = bool(os.environ.get('CX_ANY_CODEX_RUNNING'))
+
+
+def read_meta(path):
+    try:
+        with path.open('rb') as fh:
+            for _ in range(32):
+                raw = fh.readline()
+                if not raw:
+                    break
+                try:
+                    obj = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if obj.get('type') == 'session_meta':
+                    payload = obj.get('payload') or {}
+                    return payload.get('id'), payload.get('model_provider')
+    except OSError:
+        pass
+    return None, None
+
+
+def codex_open_inodes():
+    result = set()
+    proc = Path('/proc')
+    if not proc.is_dir():
+        return None
+    for process in proc.iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            cmdline = (process / 'cmdline').read_bytes().lower()
+        except OSError:
+            continue
+        if b'codex' not in cmdline:
+            continue
+        try:
+            fds = list((process / 'fd').iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                st = fd.stat()
+            except OSError:
+                continue
+            result.add((st.st_dev, st.st_ino))
+    return result
+
+
+def rewrite_meta(path, wanted):
+    original = path.stat()
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
+    tmp = Path(tmp_name)
+    changed = False
+    try:
+        os.fchmod(fd, original.st_mode & 0o7777)
+        with path.open('rb') as src, os.fdopen(fd, 'wb') as dst:
+            for raw in src:
+                output = raw
+                if not changed:
+                    try:
+                        obj = json.loads(raw)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        obj = None
+                    if isinstance(obj, dict) and obj.get('type') == 'session_meta':
+                        payload = obj.setdefault('payload', {})
+                        payload['model_provider'] = wanted
+                        output = (json.dumps(obj, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+                        changed = True
+                dst.write(output)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if not changed:
+            tmp.unlink(missing_ok=True)
+            return False
+        os.replace(tmp, path)
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return True
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+rollouts = []
+for dirname in ('sessions', 'archived_sessions'):
+    root = home / dirname
+    if root.is_dir():
+        rollouts.extend(root.rglob('*.jsonl'))
+
+open_inodes = codex_open_inodes()
+already = []
+planned = []
+skipped = []
+unreadable = []
+for path in sorted(rollouts):
+    thread_id, provider = read_meta(path)
+    if not thread_id or provider is None:
+        unreadable.append(str(path))
+        continue
+    if provider == target:
+        already.append(thread_id)
+        continue
+    try:
+        st = path.stat()
+    except OSError:
+        unreadable.append(str(path))
+        continue
+    item = {'path': str(path.relative_to(home)), 'id': thread_id,
+            'from': provider, 'to': target, 'mtime_ns': st.st_mtime_ns}
+    is_open = ((st.st_dev, st.st_ino) in open_inodes) if open_inodes is not None else any_codex_running
+    if is_open:
+        skipped.append(item)
+    else:
+        planned.append(item)
+
+manifest = None
+if planned:
+    backup_root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')
+    manifest = backup_root / f'{stamp}.json'
+    fd, tmp_name = tempfile.mkstemp(prefix='.manifest-', suffix='.tmp', dir=backup_root)
+    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+        json.dump({'target': target, 'changes': planned}, fh, ensure_ascii=False, indent=2)
+        fh.write('\n')
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_name, manifest)
+    os.chmod(manifest, 0o600)
+
+changed_ids = []
+errors = []
+for item in planned:
+    path = home / item['path']
+    try:
+        if rewrite_meta(path, target):
+            changed_ids.append(item['id'])
+    except Exception as exc:
+        errors.append(f'{path}: {exc}')
+
+indexed_ids = already + changed_ids
+db_updates = 0
+if state.is_file() and indexed_ids:
+    con = sqlite3.connect(state, timeout=15)
+    try:
+        con.execute('PRAGMA busy_timeout=15000')
+        for start in range(0, len(indexed_ids), 400):
+            batch = indexed_ids[start:start + 400]
+            marks = ','.join('?' for _ in batch)
+            db_updates += con.execute(
+                f'UPDATE threads SET model_provider=? WHERE id IN ({marks}) AND model_provider<>?',
+                [target, *batch, target]).rowcount
+        con.commit()
+    finally:
+        con.close()
+
+if not quiet or changed_ids or skipped or unreadable or errors:
+    print(f'  rollout provider: {len(changed_ids)} 已修改, {len(already)} 已一致, '
+          f'{len(skipped)} 运行中跳过, {len(unreadable)} 无法识别')
+    print(f'  SQLite 索引: {db_updates} 条已同步到 provider={target}')
+    if manifest:
+        print(f'  provider 元数据备份: {manifest}')
+for item in skipped:
+    print(f"  跳过运行中会话: {item['id']}")
+for error in errors:
+    print(f'  错误: {error}')
+if errors:
+    raise SystemExit(1)
 PYEOF
 }
 
-# 提示运行中的 codex 进程需重启（base_url 在进程内固化，无法热切换）
+_current_model_provider() {
+    local provider
+    provider=$(sed -n 's/^model_provider[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$CODEX_CONFIG" 2>/dev/null | head -n1)
+    echo "${provider:-openai}"
+}
+
+cmd_sync_history() {
+    local quiet=false
+    [ "${1:-}" = "--quiet" ] && quiet=true
+    _normalize_history "$(_current_model_provider)" "$quiet"
+}
+
+# Codex 的模型客户端与 provider 都是 session-scoped；配置文件改动只影响新进程。
+_running_codex_pids() {
+    command -v pgrep >/dev/null 2>&1 || return 0
+    pgrep -x codex 2>/dev/null || true
+}
+
 _warn_running() {
-    local n
-    n=$(pgrep -fc "vendor/x86_64-unknown-linux-musl/bin/codex$" 2>/dev/null || echo 0)
-    [ "$n" -gt 0 ] 2>/dev/null || return 0
+    local pids n
+    pids=$(_running_codex_pids)
+    [ -n "$pids" ] || return 0
+    n=$(printf '%s\n' "$pids" | wc -l | tr -d ' ')
     echo -e "${YELLOW}!${NC} 检测到 $n 个正在运行的 codex 进程"
-    echo -e "  ${DIM}base_url 在进程启动时已固化，需重启 codex 才会使用新中转站${NC}"
-    echo -e "  ${DIM}重启后用 /resume 可继续原会话（历史不会丢失）${NC}"
+    echo -e "  ${DIM}它们会继续使用启动时的 profile，不会被本次切换打断或热切换。${NC}"
+    echo -e "  ${DIM}新启动的 codex 才会使用当前 profile；运行 cx ps 可查看进程。${NC}"
+    echo -e "  ${DIM}要让同一对话换 API：等当前 turn 完成，退出旧进程，再用 codex resume。${NC}"
+    echo -e "  ${DIM}不要让两个进程同时 resume 并写入同一个会话。${NC}"
+}
+
+cmd_ps() {
+    local pids pid
+    pids=$(_running_codex_pids)
+    if [ -z "$pids" ]; then
+        echo -e "${YELLOW}当前没有运行中的 Codex 进程${NC}"
+        return 0
+    fi
+
+    printf "%-9s %-10s %-12s %-38s %s\n" "PID" "TTY" "PROFILE" "SESSION" "CWD"
+    while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        local tty="-" profile="-" session="-" cwd="-" value fd target
+        tty=$(ps -p "$pid" -o tty= 2>/dev/null | tr -d ' ' || true)
+        [ -n "$tty" ] || tty="-"
+        if [ -d "/proc/$pid" ]; then
+            cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || echo "-")
+            profile=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null \
+                | sed -n 's/^CX_ACTIVE_PROFILE=//p' | head -n1)
+            [ -n "$profile" ] || profile="-"
+            for fd in /proc/"$pid"/fd/*; do
+                target=$(readlink "$fd" 2>/dev/null || true)
+                case "$target" in
+                    */rollout-*.jsonl)
+                        value=${target%.jsonl}
+                        session=${value: -36}
+                        break
+                        ;;
+                esac
+            done
+        fi
+        printf "%-9s %-10s %-12s %-38s %s\n" "$pid" "$tty" "$profile" "$session" "$cwd"
+    done <<< "$pids"
 }
 
 # ── list ─────────────────────────────────────────────────────────────
@@ -544,8 +784,58 @@ cmd_test() {
     esac
 }
 
-# ── exec ─────────────────────────────────────────────────────────────
-# 临时使用某 profile 执行命令，不修改全局激活状态
+# ── run / exec ───────────────────────────────────────────────────────
+_toml_string() {
+    jq -Rn --arg value "$1" '$value'
+}
+
+_exec_codex_profile() {
+    local name="$1" codex_command="$2"
+    shift 2
+    local url key wire provider_toml
+    url=$(read_profiles ".profiles[\"$name\"].url")
+    key=$(read_profiles ".profiles[\"$name\"].key")
+    wire=$(read_profiles ".profiles[\"$name\"].wire_api // \"responses\"")
+    provider_toml="{ name = $(_toml_string "cx ($name)"), base_url = $(_toml_string "$url"), wire_api = $(_toml_string "$wire"), env_key = \"CX_PROFILE_API_KEY\" }"
+
+    CX_PROFILE_API_KEY="$key" CX_ACTIVE_PROFILE="$name" \
+    OPENAI_API_KEY="$key" OPENAI_BASE_URL="$url" \
+        command "$codex_command" \
+        -c "model_provider=$(_toml_string "$CX_PROVIDER")" \
+        -c "model_providers.$CX_PROVIDER=$provider_toml" \
+        "$@"
+}
+
+# 启动一个绑定到指定 profile 的独立 Codex，不改全局 active/config/auth。
+cmd_run() {
+    if [ $# -lt 1 ]; then
+        echo -e "${RED}用法: cx run <名称> [--resume] [-- <codex 参数>]${NC}"
+        return 1
+    fi
+    local name="$1" resume=false
+    shift
+    local profile
+    profile=$(read_profiles ".profiles[\"$name\"] // empty")
+    if [ -z "$profile" ] || [ "$profile" = "null" ]; then
+        echo -e "${RED}Profile '$name' 不存在${NC}"; return 1
+    fi
+    if [ "${1:-}" = "--resume" ]; then
+        resume=true
+        shift
+    fi
+    [ "${1:-}" = "--" ] && shift
+
+    _normalize_history "$CX_PROVIDER" true
+    echo -e "${CYAN}启动独立 Codex：profile '$name'（不改变全局配置）${NC}"
+    if [ "$resume" = true ]; then
+        _exec_codex_profile "$name" "${CODEX_BIN:-codex}" resume --all "$@"
+    else
+        _exec_codex_profile "$name" "${CODEX_BIN:-codex}" "$@"
+    fi
+}
+
+# 临时使用某 profile 执行命令，不修改全局激活状态。
+# 对 codex 命令同时覆盖 provider table；只改环境变量不足以覆盖 custom provider 的 base_url。
 cmd_exec() {
     if [ $# -lt 1 ]; then
         echo -e "${RED}用法: cx exec <名称> -- <命令>${NC}"
@@ -562,14 +852,31 @@ cmd_exec() {
     fi
     if [ $# -lt 1 ]; then echo -e "${RED}缺少要执行的命令${NC}"; return 1; fi
 
-    local url key
+    local url key command_name command_path
     url=$(read_profiles ".profiles[\"$name\"].url")
     key=$(read_profiles ".profiles[\"$name\"].key")
+    command_path="$1"
+    command_name=${command_path##*/}
 
     echo -e "${CYAN}使用 profile '$name' 执行（不改变全局配置）${NC}"
-    # 通过 -c 覆盖 provider 配置，避免污染 config.toml
-    OPENAI_API_KEY="$key" OPENAI_BASE_URL="$url" \
-        CODEX_PROFILE_OVERRIDE="$name" "$@"
+    if [ "$command_name" = "codex" ]; then
+        shift
+        _normalize_history "$CX_PROVIDER" true
+        if [ "${1:-}" = "resume" ]; then
+            local arg has_all=0
+            for arg in "$@"; do
+                [ "$arg" = "--all" ] && has_all=1
+            done
+            if [ "$has_all" -eq 0 ]; then
+                shift
+                set -- resume --all "$@"
+            fi
+        fi
+        _exec_codex_profile "$name" "$command_path" "$@"
+    else
+        CX_ACTIVE_PROFILE="$name" OPENAI_API_KEY="$key" OPENAI_BASE_URL="$url" \
+            command "$@"
+    fi
 }
 
 # ── export / import-file ─────────────────────────────────────────────
@@ -636,8 +943,8 @@ cmd_update() {
     tmp=$(mktemp -d)
     echo -e "${CYAN}从 GitHub 获取最新版本...${NC}"
     if git clone --depth 1 "$REPO_URL" "$tmp/cx-cli" >/dev/null 2>&1; then
-        install -m 755 "$tmp/cx-cli/cx" "$HOME/.local/bin/cx"
-        echo -e "${GREEN}✓${NC} 已更新到最新版本"
+        bash "$tmp/cx-cli/install.sh"
+        echo -e "${GREEN}✓${NC} cx、补全和 shell wrapper 已更新"
     else
         echo -e "${RED}✗ 更新失败，请检查网络或仓库地址${NC}"
         rm -rf "$tmp"; return 1
@@ -687,35 +994,83 @@ cmd_doctor() {
     fi
 
     if [ -f "$CODEX_STATE" ] && command -v python3 >/dev/null 2>&1; then
-        CX_STATE="$CODEX_STATE" CX_PROV="$CX_PROVIDER" python3 << 'PYEOF' 2>/dev/null || true
-import os, sqlite3
-con = sqlite3.connect('file:'+os.environ['CX_STATE']+'?mode=ro', uri=True)
-rows = con.execute('select model_provider,count(*) from threads group by 1').fetchall()
-prov = os.environ['CX_PROV']
-tot = sum(c for _, c in rows)
-vis = dict(rows).get(prov, 0)
-if tot == vis:
-    print(f'\033[0;32m✓\033[0m 全部 {tot} 条会话均可 /resume')
-else:
-    print(f'\033[1;33m!\033[0m 仅 {vis}/{tot} 条可见，其余被 provider 过滤：')
-    for p, c in rows:
-        if p != prov:
-            print(f'    {p}: {c} 条')
-    print('  运行 \033[1mcx fix\033[0m 归一全部历史')
+        CX_STATE="$CODEX_STATE" CX_HOME_DIR="$CODEX_HOME" CX_PROV="$CX_PROVIDER" python3 << 'PYEOF' 2>/dev/null || true
+import collections
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+home = Path(os.environ['CX_HOME_DIR'])
+provider = os.environ['CX_PROV']
+rollouts = collections.Counter()
+unreadable = 0
+for dirname in ('sessions', 'archived_sessions'):
+    root = home / dirname
+    if not root.is_dir():
+        continue
+    for path in root.rglob('*.jsonl'):
+        found = False
+        try:
+            with path.open('rb') as fh:
+                for _ in range(32):
+                    raw = fh.readline()
+                    if not raw:
+                        break
+                    event = json.loads(raw)
+                    if event.get('type') == 'session_meta':
+                        rollouts[(event.get('payload') or {}).get('model_provider', '<missing>')] += 1
+                        found = True
+                        break
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        if not found:
+            unreadable += 1
+
+con = sqlite3.connect('file:' + os.environ['CX_STATE'] + '?mode=ro', uri=True)
+db_rows = collections.Counter(dict(con.execute(
+    'select model_provider,count(*) from threads group by 1').fetchall()))
+integrity = con.execute('pragma integrity_check').fetchone()[0]
 con.close()
+
+rollout_total = sum(rollouts.values())
+db_total = sum(db_rows.values())
+ok = (integrity == 'ok' and unreadable == 0 and rollout_total == db_total
+      and rollouts == db_rows and set(rollouts) <= {provider})
+if ok:
+    print(f'\033[0;32m✓\033[0m rollout/SQLite 一致：{rollout_total} 条，provider={provider}')
+else:
+    print('\033[1;33m!\033[0m rollout 与 SQLite/provider 未完全一致')
+    print(f'  rollout: {dict(rollouts)}；无法识别: {unreadable}')
+    print(f'  SQLite : {dict(db_rows)}；integrity: {integrity}')
+    print('  运行 \033[1mcx fix\033[0m 备份并修复')
 PYEOF
     fi
     echo
 }
 
 cmd_fix() {
-    echo -e "${CYAN}归一历史会话 provider → $CX_PROVIDER ...${NC}"
+    local target bk
+    target="$CX_PROVIDER"
+    bk="$CODEX_HOME/_cx_backup_$(date +%Y%m%d%H%M%S)-$$"
+    echo -e "${CYAN}归一历史会话 provider → $target ...${NC}"
+    mkdir -p "$bk"
     if [ -f "$CODEX_STATE" ]; then
-        local bk="$CODEX_HOME/_cx_backup_$(date +%Y%m%d%H%M%S)"
-        mkdir -p "$bk" && cp "$CODEX_STATE" "$bk/" 2>/dev/null && \
-            echo -e "${GREEN}✓${NC} 已备份到 $bk"
+        CX_STATE="$CODEX_STATE" CX_BK="$bk/state_5.sqlite" python3 - << 'PYEOF'
+import os, sqlite3
+src = sqlite3.connect('file:' + os.environ['CX_STATE'] + '?mode=ro', uri=True)
+dst = sqlite3.connect(os.environ['CX_BK'])
+src.backup(dst)
+dst.close()
+src.close()
+PYEOF
     fi
-    _normalize_history
+    for dirname in sessions archived_sessions; do
+        [ -d "$CODEX_HOME/$dirname" ] && cp -al "$CODEX_HOME/$dirname" "$bk/$dirname"
+    done
+    chmod -R go-rwx "$bk" 2>/dev/null || true
+    echo -e "${GREEN}✓${NC} 已备份到 $bk"
+    _normalize_history "$target"
     echo -e "${GREEN}✓${NC} 完成，运行 cx doctor 复查"
 }
 
@@ -731,7 +1086,9 @@ cx - Codex CLI 中转站快速切换工具
   cx use [名称]                                切换到指定 profile（无参数用 fzf 选择）
   cx edit <名称> --key|--url|--tag|--wire <值> 就地修改 profile 属性
   cx test [名称]                               测试 profile 连通性
+  cx run <名称> [--resume] [-- <codex 参数>]  用指定 profile 启动独立 Codex
   cx exec <名称> -- <命令>                     临时使用某 profile 执行命令
+  cx ps                                        查看运行中的 Codex 及启动 profile
   cx rm <名称>                                 删除 profile
   cx rename <旧名> <新名>                      重命名 profile
   cx show <名称>                               查看 profile 详情
@@ -740,7 +1097,8 @@ cx - Codex CLI 中转站快速切换工具
   cx import [名称]                             把当前 codex 配置导入为 profile
   cx backup                                    备份当前配置与会话数据库
   cx doctor                                    体检 + 会话可见性检查
-  cx fix                                       归一历史会话，修复 /resume 看不到的问题
+  cx fix                                       备份并归一历史，修复 /resume 看不到的问题
+  cx sync-history [--quiet]                    按当前 provider 同步历史元数据与索引
   cx update                                    从 GitHub 更新到最新版本
   cx help                                      显示帮助
 
@@ -751,12 +1109,15 @@ cx - Codex CLI 中转站快速切换工具
   cx use                                       # fzf 交互选择
   cx edit mytokenpi --key sk-new-key
   cx test mytokenpi
+  cx run niuwa88                               # 新进程固定使用 niuwa88
+  cx run mytokenpi --resume                    # 用 mytokenpi 打开全局历史 picker
   cx exec niuwa88 -- codex "你好"
   cx list --tag dev
   cx export --file backup.json
 
 说明:
-  Codex 的 /resume 会话列表按 model_provider 过滤（官方硬编码，无开关）。
+  Codex 0.146.0 的 /resume picker 会按 model_provider 过滤，
+  当前公开配置没有跨 provider 展示的开关。
   本工具将 provider 恒定为 "cx"，切换时只改 base_url 与 key，
   因此切换任何中转站，全部历史会话始终可见。
 EOF
@@ -780,7 +1141,9 @@ main() {
         use|switch)       with_lock cmd_use "$@" ;;
         edit)             with_lock cmd_edit "$@" ;;
         test)             cmd_test "$@" ;;
+        run)              cmd_run "$@" ;;
         exec)             cmd_exec "$@" ;;
+        ps)               cmd_ps "$@" ;;
         rm|del|remove)    with_lock cmd_rm "$@" ;;
         rename|mv)        with_lock cmd_rename "$@" ;;
         show|info)        cmd_show "$@" ;;
@@ -790,6 +1153,7 @@ main() {
         backup)           cmd_backup "$@" ;;
         doctor|dr)        cmd_doctor "$@" ;;
         fix)              with_lock cmd_fix "$@" ;;
+        sync-history)     with_lock cmd_sync_history "$@" ;;
         update)           cmd_update "$@" ;;
         help|-h|--help)   usage ;;
         *)

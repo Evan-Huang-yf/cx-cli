@@ -15,7 +15,10 @@
 
 ### 根因
 
-Codex 把会话索引存在 `~/.codex/state_5.sqlite` 的 `threads` 表，每条会话记录了创建时所用的 `model_provider`。`/resume` 的列表查询里有这么一段（硬编码在官方二进制中）：
+Codex 把会话 rollout 存在 `~/.codex/sessions/**/*.jsonl`，并在
+`~/.codex/state_5.sqlite` 的 `threads` 表维护索引。每条会话都记录创建时的
+`model_provider`。在 Codex CLI 0.146.0 中，resume picker 实测会同时按
+provider 和 cwd 过滤：
 
 ```sql
 SELECT ... FROM threads
@@ -31,9 +34,12 @@ WHERE 1 = 1
 CREATE INDEX idx_threads_provider ON threads(model_provider);
 ```
 
-这说明按 provider 隔离会话是**刻意的产品设计**，不是 bug —— 大概是担心跨 provider 恢复会话时消息格式不兼容（比如 `wire_api` 从 `responses` 换成 `chat`，reasoning item 无法回放）。
+对应源码可见 [thread list 的默认 provider filter](https://github.com/openai/codex/blob/rust-v0.146.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L4463-L4474)
+和 [SQLite 查询构造](https://github.com/openai/codex/blob/rust-v0.146.0/codex-rs/state/src/runtime/threads.rs#L1289-L1300)。
 
-对官方用户没问题，因为他们一辈子只有一个 `openai` provider。但如果你在多个中转站之间切换，每个中转站一个 provider id，**会话就被切成了互不可见的若干个桶**。
+如果每个中转站使用不同 provider id，会话就被切成互不可见的若干个桶。
+另外，Codex 会从 JSONL rollout 修复 SQLite 索引，所以只执行
+`UPDATE threads SET model_provider=...` 不是持久修复，下次扫描后旧值会回来。
 
 实测某台机器上的分布：
 
@@ -62,7 +68,8 @@ wire_api = "responses"
 requires_openai_auth = true
 ```
 
-同时 `cx use` 会自动把历史会话的 `model_provider` 归一到 `cx`。于是：
+同时 `cx use` 会原子更新 JSONL 中的 `session_meta.model_provider` 和 SQLite
+索引；运行中仍被 Codex 打开的 rollout 会跳过，关闭后下次同步再处理。于是：
 
 - 全部历史会话在任何中转站下都可见
 - 以后新增任何中转站，都不会再分桶
@@ -78,7 +85,8 @@ cd cx-cli
 source ~/.bashrc     # 或 ~/.zshrc
 ```
 
-安装脚本会做三件事：把 `cx` 装到 `~/.local/bin/`、安装 bash 补全、向 shell rc 注入一个 wrapper 函数。
+安装脚本会把 `cx` 装到 `~/.local/bin/`、安装 bash 补全和可更新的 shell
+wrapper，并在 shell rc 中加入一条加载入口。
 
 ## 快速开始
 
@@ -89,7 +97,7 @@ cx import relay-a
 # 添加更多中转站
 cx add relay-b --key sk-xxx --url https://relay-b.example.com/v1 --tag prod
 
-# 切换（立即生效，无需 source）
+# 切换默认 profile（当前 shell 与之后启动的新 Codex 立即生效）
 cx use relay-b
 
 # 检查会话可见性
@@ -102,7 +110,7 @@ cx doctor
 ── cx 体检 ──
 ✓ config.toml 存在
 ✓ model_provider = cx（正确）
-✓ 全部 46 条会话均可 /resume
+✓ rollout/SQLite 一致：46 条，provider=cx
 ```
 
 ## 命令
@@ -115,7 +123,9 @@ cx doctor
 | `cx use [名称]` | 切换（无参数时用 fzf 交互选择） |
 | `cx edit <名称> --key\|--url\|--tag\|--wire <值>` | 就地修改属性 |
 | `cx test [名称]` | 测试连通性 |
+| `cx run <名称> [--resume] [-- <codex 参数>]` | 用指定 profile 启动独立 Codex，不改全局配置 |
 | `cx exec <名称> -- <命令>` | 临时使用某 profile 执行命令，不改全局配置 |
+| `cx ps` | 查看运行中的 Codex、启动 profile、session 和 cwd |
 | `cx rm <名称>` | 删除 |
 | `cx rename <旧名> <新名>` | 重命名 |
 | `cx show <名称>` | 查看详情 |
@@ -125,6 +135,7 @@ cx doctor
 | `cx backup` | 备份配置与会话数据库 |
 | `cx doctor` | 体检 + 会话可见性检查 |
 | `cx fix` | 归一历史会话，修复 `/resume` 看不到的问题 |
+| `cx sync-history [--quiet]` | 按当前 provider 同步 rollout 与 SQLite |
 | `cx update` | 从 GitHub 更新 |
 
 ### 示例
@@ -137,6 +148,9 @@ cx use                          # fzf 交互选择
 cx list --tag dev               # 按标签过滤
 cx edit relay-b --key sk-new  # 换 key（若是当前 profile 会自动重新应用）
 cx exec relay-a -- codex "你好" # 临时用另一个中转站，不改全局
+cx run relay-a                 # 独立 Codex，适合多终端并行使用不同 API
+cx run relay-b --resume        # 用 relay-b 打开跨目录历史 picker
+cx ps                          # 查看每个运行中 Codex 启动时的 profile
 cx export --file backup.json    # 备份
 ```
 
@@ -149,7 +163,9 @@ cx fix        # 自动备份后，把所有历史会话归一到 provider=cx
 cx doctor     # 复查
 ```
 
-`cx fix` 在修改前会自动备份 `state_5.sqlite` 到 `~/.codex/_cx_backup_<时间戳>/`。
+`cx fix` 在修改前会创建 SQLite 一致性快照和 rollout 快照到
+`~/.codex/_cx_backup_<时间戳>/`，并把逐文件 provider 变更清单写到
+`~/.cx-profiles/history-provider-backups/`。
 
 ## 工作原理
 
@@ -158,9 +174,9 @@ cx doctor     # 复查
 1. **改写 `~/.codex/config.toml`** —— 只替换 `[model_providers.cx]` 段里的 `base_url` / `wire_api`，其余配置（`features` / `projects` / `tui` 等）原样保留
 2. **改写 `~/.codex/auth.json`** —— 写入该 profile 的 API Key
 3. **写 `~/.cx-profiles/env.sh`** —— 导出 `OPENAI_API_KEY` / `OPENAI_BASE_URL`，由 shell wrapper 立即 source
-4. **归一历史会话** —— 把 `threads.model_provider` 统一为 `cx`
+4. **归一历史会话** —— 同时更新 rollout JSONL 与 `threads.model_provider`
 
-### 为什么切换后立即生效
+### “立即生效”具体指什么
 
 安装时向 shell rc 注入了一个 wrapper 函数：
 
@@ -174,13 +190,19 @@ cx() {
 }
 ```
 
-调用真正的 `cx` 二进制后立即 `source env.sh`，所以环境变量落在**当前 shell**，不用新开终端。
+调用真正的 `cx` 后立即 `source env.sh`，所以当前 shell 和之后启动的 Codex
+无需新开终端就会使用新 profile。已经运行的 Codex 是另一回事，见下一节。
 
-## 已知限制：运行中的 codex 进程不会自动切换
+## 运行中的 Codex 能否无缝热切换
 
-**切换后，已经在运行的 codex 进程仍会使用旧的中转站，必须重启才生效。**
+结论：**不能在同一个运行中 Codex 会话里原地切换 provider/base URL。**
+它可以继续稳定使用旧 profile；新启动的 Codex 才使用新 profile。
 
-这不是本工具偷懒，而是 Codex 的架构决定的。实测验证过程（用两个本地假上游服务器，按端口区分配置来源）：
+Codex 0.146.0 源码中，`ModelClient::new` 明确要求 provider 等参数在整个
+session 生命周期内稳定；`refresh_runtime_config` 只刷新允许热更新的用户配置，
+保留 `SessionConfiguration.provider`。App Server 的配置重载因此也不能完成
+provider 热切换。参见 [session-scoped ModelClient](https://github.com/openai/codex/blob/rust-v0.146.0/codex-rs/core/src/client.rs#L420-L466)
+与 [runtime config refresh](https://github.com/openai/codex/blob/rust-v0.146.0/codex-rs/core/src/session/mod.rs#L1638-L1686)。实测结果一致：
 
 | 实验 | 结果 |
 |---|---|
@@ -189,21 +211,37 @@ cx() {
 
 `base_url` 在进程启动时读入内存后就固化了，新一轮对话也不会重读 `config.toml`（进程也不持有该文件的 fd，读完即关）。
 
-二进制里虽然存在 `reload_user_config` 这个内部 Op，但 TUI **没有暴露任何触发入口**（没有 `/reload` 斜杠命令），也不监听 `SIGHUP`。所以"改文件让运行中的进程热切换"这条路在当前版本走不通。
+向进程发送 `SIGHUP` 也不是 reload：App Server 把它当作优雅关闭信号。
+`cx` 不会自动杀进程或向另一个终端注入按键。
 
-因此 `cx use` 检测到有 codex 在运行时，会明确提示你重启：
+因此 `cx use` 检测到 Codex 在运行时，会明确区分旧进程和新进程：
 
 ```
 ! 检测到 2 个正在运行的 codex 进程
-  base_url 在进程启动时已固化，需重启 codex 才会使用新中转站
-  重启后用 /resume 可继续原会话（历史不会丢失）
+  它们会继续使用启动时的 profile，不会被本次切换打断或热切换。
+  新启动的 codex 才会使用当前 profile；运行 cx ps 可查看进程。
 ```
 
-好消息是：因为 provider 恒定，**重启后 `/resume` 能看到全部历史**，直接续上原来的对话即可。
+两个终端需要同时使用不同 API 时，不要来回修改全局默认值，直接运行：
+
+```bash
+cx run relay-a
+cx run relay-b
+```
+
+两个进程各自在启动时固定 profile，互不影响。要让**同一对话**换 API，安全流程是：
+
+1. 等旧进程当前 turn 完成。
+2. 退出旧 Codex。
+3. 在新终端运行 `cx run relay-b --resume`，选择该会话继续。
+
+不要让两个 Codex 进程同时 resume 并写入同一个 session JSONL。
 
 ## 次要限制：cwd 也参与过滤
 
-`/resume` 的查询里还有 `AND threads.cwd IN (...)` —— 会话列表也按**工作目录**隔离。这同样是官方设计，`cx` 不改变这个行为。所以在 A 目录看不到 B 目录的会话属于正常现象，与中转站切换无关。
+`/resume` 的查询还会按 cwd 过滤。安装后的 shell wrapper 会让命令行
+`codex resume` 默认添加 `--all`；在已打开 TUI 的 `/resume` picker 中，可用方向键
+把 `Filter: Cwd` 切到 `All`。
 
 ## 安全说明
 
@@ -218,7 +256,9 @@ cx() {
 |---|---|
 | `~/.cx-profiles/profiles.json` | profile 数据 |
 | `~/.cx-profiles/env.sh` | 由 cx 生成的环境变量，供 shell wrapper source |
+| `~/.cx-profiles/shell-wrapper.sh` | 可随升级覆盖的 shell 集成 |
 | `~/.cx-profiles/backups/` | `cx backup` 的备份 |
+| `~/.cx-profiles/history-provider-backups/` | provider 归一变更清单 |
 | `~/.codex/config.toml` | codex 主配置（cx 只改 provider 段） |
 | `~/.codex/auth.json` | codex 认证 |
 | `~/.codex/state_5.sqlite` | codex 会话索引 |
@@ -235,7 +275,17 @@ cx() {
 
 - 已在 Codex CLI **v0.146.0** 上验证
 - Linux / macOS（bash 与 zsh）
+- `cx ps` 的 profile/session/cwd 详情需要 Linux `/proc`；macOS 仍可查看 PID/TTY
 - 表结构 `state_5.sqlite` 与过滤逻辑可能随 codex 版本变化，升级后如遇异常请先跑 `cx doctor`
+
+## 测试
+
+```bash
+tests/test.sh
+```
+
+集成测试使用临时 `HOME`，覆盖 rollout/SQLite 同步、幂等性、运行中 rollout
+保护、独立 profile 参数注入，以及 `cx run --resume`。
 
 ## 致谢
 
