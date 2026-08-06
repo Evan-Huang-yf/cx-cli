@@ -1,0 +1,6 @@
+*.log
+*.tmp
+.DS_Store
+profiles.json
+env.sh
+backups/
