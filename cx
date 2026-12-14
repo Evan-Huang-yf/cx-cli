@@ -228,8 +228,14 @@ def codex_open_inodes():
     proc = Path('/proc')
     if not proc.is_dir():
         return None
+    my_uid = os.getuid()
     for process in proc.iterdir():
         if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != my_uid:
+                continue
+        except OSError:
             continue
         try:
             cmdline = (process / 'cmdline').read_bytes().lower()
@@ -391,7 +397,8 @@ cmd_sync_history() {
 # Codex 的模型客户端与 provider 都是 session-scoped；配置文件改动只影响新进程。
 _running_codex_pids() {
     command -v pgrep >/dev/null 2>&1 || return 0
-    pgrep -x codex 2>/dev/null || true
+    # 只看当前用户的进程：共享服务器上其他用户的 codex 与本机 ~/.codex 无关
+    pgrep -x -u "$(id -u)" codex 2>/dev/null || true
 }
 
 _warn_running() {
