@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TEST_ROOT=$(mktemp -d)
-trap 'rm -rf "$TEST_ROOT"' EXIT
+trap 'kill $(pgrep -u "$(id -u)" -f -- "cxtest-daemon-$$") 2>/dev/null || true; rm -rf "$TEST_ROOT"' EXIT
 
 export HOME="$TEST_ROOT/home"
 export CODEX_HOME="$HOME/.codex"
@@ -151,6 +151,68 @@ assert_eq "$(<"$HOME/captured-key")" "key-b"
 rg -q '^resume$' "$HOME/captured-args"
 rg -q '^--all$' "$HOME/captured-args"
 rg -q '^--include-non-interactive$' "$HOME/captured-args"
+
+# cx use / edit 必须让 app-server daemon 换成新 key（否则交互 TUI 报 Invalid token）。
+# 用独立的进程名模拟 daemon，避免碰到真实 daemon。
+# 假 daemon：进程名必须是 codex（指向 sleep 的同名软链），参数里带唯一标记。
+export CX_DAEMON_PATTERN="cxtest-daemon-$$"
+mkdir -p "$TEST_ROOT/daemonbin"
+ln -s "$(command -v sleep)" "$TEST_ROOT/daemonbin/codex"
+export CX_FAKE_DAEMON_BIN="$TEST_ROOT/daemonbin/codex"
+cat > "$TEST_ROOT/bin/codex-daemon" <<'SH'
+#!/usr/bin/env bash
+if [ "$1 $2 $3" = "app-server daemon restart" ]; then
+    kill $(pgrep -u "$(id -u)" -f -- "$CX_DAEMON_PATTERN") 2>/dev/null || true
+    printf '%s\n' "${CX_ACTIVE_PROFILE:-}" >> "$HOME/daemon-restarts"
+    setsid bash -c 'exec -a "codex app-server $0" "$1" 60' "$CX_DAEMON_PATTERN" "$CX_FAKE_DAEMON_BIN" >/dev/null 2>&1 < /dev/null &
+    exit 0
+fi
+exit 1
+SH
+chmod +x "$TEST_ROOT/bin/codex-daemon"
+start_fake_daemon() {
+    OPENAI_API_KEY="$1" OPENAI_BASE_URL="$2" CX_ACTIVE_PROFILE="$3" \
+        setsid bash -c 'exec -a "codex app-server $0" "$1" 60' "$CX_DAEMON_PATTERN" "$CX_FAKE_DAEMON_BIN" >/dev/null 2>&1 < /dev/null &
+    sleep 0.3
+}
+fake_daemon_env() {
+    local pid
+    pid=$(pgrep -x -u "$(id -u)" codex | while read -r p; do tr '\0' ' ' < /proc/$p/cmdline | grep -q -- "$CX_DAEMON_PATTERN" && echo $p; done | head -n1)
+    tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$1=//p"
+}
+rm -f "$HOME/daemon-restarts"
+start_fake_daemon key-a http://127.0.0.1:18081/v1 relay-a
+
+CODEX_BIN="$TEST_ROOT/bin/codex-daemon" "$ROOT/cx" use relay-b >/dev/null
+assert_eq "$(fake_daemon_env OPENAI_API_KEY)" "key-b"
+assert_eq "$(fake_daemon_env CX_ACTIVE_PROFILE)" "relay-b"
+assert_eq "$(wc -l < "$HOME/daemon-restarts" | tr -d ' ')" "1"
+
+# key 已一致时不重复重启
+CODEX_BIN="$TEST_ROOT/bin/codex-daemon" "$ROOT/cx" use relay-b >/dev/null
+assert_eq "$(wc -l < "$HOME/daemon-restarts" | tr -d ' ')" "1"
+
+# --no-restart 只改配置，不动 daemon
+CODEX_BIN="$TEST_ROOT/bin/codex-daemon" "$ROOT/cx" use relay-a --no-restart >/dev/null
+assert_eq "$(jq -r .OPENAI_API_KEY "$CODEX_HOME/auth.json")" "key-a"
+assert_eq "$(fake_daemon_env OPENAI_API_KEY)" "key-b"
+
+# 修改当前 profile 的 key 也会重启 daemon
+CODEX_BIN="$TEST_ROOT/bin/codex-daemon" "$ROOT/cx" edit relay-a --key key-a2 >/dev/null
+assert_eq "$(fake_daemon_env OPENAI_API_KEY)" "key-a2"
+
+# cx ps 单独显示 daemon 及其 profile
+ps_output=$("$ROOT/cx" ps)
+rg -q 'app-server daemon: pid [0-9]+  profile relay-a' <<< "$ps_output" || fail "cx ps did not show daemon"
+kill $(pgrep -u "$(id -u)" -f -- "$CX_DAEMON_PATTERN") 2>/dev/null || true
+unset CX_DAEMON_PATTERN CX_FAKE_DAEMON_BIN
+
+# rm 删除前留备份，可用 import-file 恢复
+echo y | "$ROOT/cx" rm relay-b >/dev/null
+[ "$(jq -r '.profiles["relay-b"] // empty' "$HOME/.cx-profiles/profiles.json")" = "" ] || fail "rm did not delete"
+bk=$(ls "$HOME/.cx-profiles/backups/"rm-*-relay-b.json)
+"$ROOT/cx" import-file "$bk" >/dev/null
+assert_eq "$(jq -r '.profiles["relay-b"].key' "$HOME/.cx-profiles/profiles.json")" "key-b"
 
 cat > "$HOME/.bashrc" <<'RC'
 

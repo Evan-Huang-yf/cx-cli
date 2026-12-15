@@ -395,10 +395,72 @@ cmd_sync_history() {
 }
 
 # Codex 的模型客户端与 provider 都是 session-scoped；配置文件改动只影响新进程。
+_is_daemon_pid() {
+    [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q 'app-server'
+}
+
+# 用户自己启动的 codex 进程（排除 app-server daemon 及其辅助进程）
 _running_codex_pids() {
     command -v pgrep >/dev/null 2>&1 || return 0
     # 只看当前用户的进程：共享服务器上其他用户的 codex 与本机 ~/.codex 无关
-    pgrep -x -u "$(id -u)" codex 2>/dev/null || true
+    local pid
+    for pid in $(pgrep -x -u "$(id -u)" codex 2>/dev/null || true); do
+        _is_daemon_pid "$pid" || echo "$pid"
+    done
+}
+
+# 新版 Codex 的交互 TUI 由常驻 app-server daemon 发起模型请求。
+# daemon 的 OPENAI_API_KEY 来自它启动时的环境，不会随 config/auth 改动刷新，
+# 不重启会出现 "新 base_url + 旧 key" → Invalid token。
+# 只在进程名为 codex 的进程里按参数识别：直接 pgrep -f 会误匹配命令行里恰好含这段文字的 shell。
+CX_DAEMON_PATTERN="${CX_DAEMON_PATTERN:-app-server .*--managed-daemon}"
+
+_daemon_pid() {
+    command -v pgrep >/dev/null 2>&1 || return 0
+    local pid
+    for pid in $(pgrep -x -u "$(id -u)" codex 2>/dev/null || true); do
+        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Eq -- "$CX_DAEMON_PATTERN"; then
+            echo "$pid"; return 0
+        fi
+    done
+}
+
+_proc_env() {  # _proc_env <pid> <VAR>
+    tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | head -n1 || true
+}
+
+# 让 daemon 使用指定 profile：已一致则跳过，否则带新环境变量重启。
+_reload_daemon() {
+    local name="$1" pid key url new_pid old_profile i
+    [ "${CX_NO_DAEMON_RESTART:-0}" = "1" ] && return 0
+    pid=$(_daemon_pid)
+    [ -n "$pid" ] || return 0
+    key=$(read_profiles ".profiles[\"$name\"].key")
+    url=$(read_profiles ".profiles[\"$name\"].url")
+    if [ -r "/proc/$pid/environ" ] \
+        && [ "$(_proc_env "$pid" OPENAI_API_KEY)" = "$key" ] \
+        && [ "$(_proc_env "$pid" OPENAI_BASE_URL)" = "$url" ]; then
+        return 0
+    fi
+
+    old_profile=$(_proc_env "$pid" CX_ACTIVE_PROFILE)
+    echo -e "${CYAN}↻${NC} 重启 Codex app-server daemon（${old_profile:-未知} → $name）..."
+    if ! CX_ACTIVE_PROFILE="$name" OPENAI_API_KEY="$key" OPENAI_BASE_URL="$url" \
+        "${CODEX_BIN:-codex}" app-server daemon restart >/dev/null 2>&1; then
+        echo -e "${YELLOW}!${NC} daemon 重启失败，请在已切换的终端里手动执行：${BOLD}codex app-server daemon restart${NC}"
+        return 0
+    fi
+    for i in 1 2 3 4 5; do
+        new_pid=$(_daemon_pid)
+        [ -n "$new_pid" ] && [ "$new_pid" != "$pid" ] && break
+        sleep 0.5
+    done
+    if [ -n "$new_pid" ] && [ "$(_proc_env "$new_pid" OPENAI_API_KEY)" = "$key" ]; then
+        echo -e "${GREEN}✓${NC} daemon 已使用 $name（pid $pid → $new_pid）"
+        echo -e "  ${DIM}已打开的交互式 codex 若断开或报错，退出后重新打开 / codex resume 即可${NC}"
+    else
+        echo -e "${YELLOW}!${NC} daemon 已重启，但未能确认它使用了新 key（pid ${new_pid:-无}）"
+    fi
 }
 
 _warn_running() {
@@ -415,6 +477,12 @@ _warn_running() {
 
 cmd_ps() {
     local pids pid
+    local dpid
+    dpid=$(_daemon_pid)
+    if [ -n "$dpid" ]; then
+        echo -e "app-server daemon: pid $dpid  profile $(_proc_env "$dpid" CX_ACTIVE_PROFILE || true)"
+        echo
+    fi
     pids=$(_running_codex_pids)
     if [ -z "$pids" ]; then
         echo -e "${YELLOW}当前没有运行中的 Codex 进程${NC}"
@@ -593,7 +661,14 @@ cmd_add() {
 
 # ── use ──────────────────────────────────────────────────────────────
 cmd_use() {
-    local name=""
+    local name="" arg rest=()
+    for arg in "$@"; do
+        case "$arg" in
+            --no-restart) CX_NO_DAEMON_RESTART=1 ;;
+            *) rest+=("$arg") ;;
+        esac
+    done
+    set -- ${rest[@]+"${rest[@]}"}
 
     if [ $# -lt 1 ]; then
         # 无参数：尝试 fzf 交互选择
@@ -634,6 +709,7 @@ cmd_use() {
     url=$(read_profiles ".profiles[\"$name\"].url")
     echo -e "${GREEN}✓${NC} 已切换到 ${BOLD}$name${NC}  ${DIM}$url${NC}"
     echo -e "  ${DIM}provider 恒为 $CX_PROVIDER，全部历史会话仍可 /resume${NC}"
+    _reload_daemon "$name"
     _warn_running
 }
 
@@ -683,6 +759,7 @@ cmd_edit() {
     # 若修改的是当前激活 profile，立即重新应用
     if [ "$name" = "$(get_active)" ]; then
         _apply_profile "$name" && echo -e "  ${DIM}已重新应用到 codex 配置${NC}"
+        _reload_daemon "$name"
         _warn_running
     fi
 }
@@ -700,12 +777,17 @@ cmd_rm() {
     read -rp "确认删除 '$name'? [y/N] " yn
     [[ "$yn" =~ ^[Yy]$ ]] || { echo "已取消"; return 0; }
 
-    local active newjson
+    local active newjson bk
+    bk="$PROFILES_DIR/backups/rm-$(date +%Y%m%d-%H%M%S)-$name.json"
+    mkdir -p "$PROFILES_DIR/backups"
+    jq --arg n "$name" '{profiles: {($n): .profiles[$n]}}' "$PROFILES_FILE" > "$bk"
+    chmod 600 "$bk" 2>/dev/null || true
     active=$(get_active)
     newjson=$(jq --arg n "$name" 'del(.profiles[$n])' "$PROFILES_FILE")
     [ "$name" = "$active" ] && newjson=$(echo "$newjson" | jq '.active = null')
     write_profiles "$newjson"
     echo -e "${GREEN}✓${NC} 已删除 $name"
+    echo -e "  ${DIM}误删可恢复：cx import-file $bk${NC}"
 }
 
 # ── rename ───────────────────────────────────────────────────────────
@@ -1090,7 +1172,8 @@ cx - Codex CLI 中转站快速切换工具
   cx current                                   查看当前激活的 profile
   cx add <名称> --key <KEY> --url <URL> [--tag <TAG>] [--wire <API>]
                                                添加中转站 profile
-  cx use [名称]                                切换到指定 profile（无参数用 fzf 选择）
+  cx use [名称] [--no-restart]                 切换 profile（无参数用 fzf 选择）；
+                                               默认同时重启 app-server daemon 使交互 codex 生效
   cx edit <名称> --key|--url|--tag|--wire <值> 就地修改 profile 属性
   cx test [名称]                               测试 profile 连通性
   cx run <名称> [--resume] [-- <codex 参数>]  用指定 profile 启动独立 Codex

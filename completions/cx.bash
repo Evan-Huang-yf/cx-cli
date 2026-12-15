@@ -21,6 +21,7 @@ _cx_completions() {
         list)     COMPREPLY=($(compgen -W "--tag" -- "$cur")) ;;
         export)   COMPREPLY=($(compgen -W "--file" -- "$cur")) ;;
         run)      COMPREPLY=($(compgen -W "--resume --" -- "$cur")) ;;
+        use)      COMPREPLY=($(compgen -W "--no-restart" -- "$cur")) ;;
         sync-history) COMPREPLY=($(compgen -W "--quiet" -- "$cur")) ;;
     esac
 }

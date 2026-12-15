@@ -120,13 +120,13 @@ cx doctor
 | `cx list [--tag <TAG>]` | 列出所有 profile（可按标签过滤） |
 | `cx current` | 查看当前激活的 profile 与会话可见性 |
 | `cx add <名称> --key <KEY> --url <URL> [--tag <TAG>] [--wire <API>]` | 添加中转站 |
-| `cx use [名称]` | 切换（无参数时用 fzf 交互选择） |
+| `cx use [名称] [--no-restart]` | 切换（无参数时用 fzf 交互选择）；默认同时重启 app-server daemon，`--no-restart` 跳过 |
 | `cx edit <名称> --key\|--url\|--tag\|--wire <值>` | 就地修改属性 |
 | `cx test [名称]` | 测试连通性 |
 | `cx run <名称> [--resume] [-- <codex 参数>]` | 用指定 profile 启动独立 Codex，不改全局配置 |
 | `cx exec <名称> -- <命令>` | 临时使用某 profile 执行命令，不改全局配置 |
 | `cx ps` | 查看运行中的 Codex、启动 profile、session 和 cwd |
-| `cx rm <名称>` | 删除 |
+| `cx rm <名称>` | 删除（删除前自动备份到 `~/.cx-profiles/backups/rm-*.json`，可用 `cx import-file` 恢复） |
 | `cx rename <旧名> <新名>` | 重命名 |
 | `cx show <名称>` | 查看详情 |
 | `cx export [--file <路径>]` | 导出 profiles |
@@ -169,12 +169,13 @@ cx doctor     # 复查
 
 ## 工作原理
 
-`cx use <名称>` 做四件事：
+`cx use <名称>` 做五件事：
 
 1. **改写 `~/.codex/config.toml`** —— 只替换 `[model_providers.cx]` 段里的 `base_url` / `wire_api`，其余配置（`features` / `projects` / `tui` 等）原样保留
 2. **改写 `~/.codex/auth.json`** —— 写入该 profile 的 API Key
 3. **写 `~/.cx-profiles/env.sh`** —— 导出 `OPENAI_API_KEY` / `OPENAI_BASE_URL`，由 shell wrapper 立即 source
 4. **归一历史会话** —— 同时更新 rollout JSONL 与 `threads.model_provider`
+5. **重启 app-server daemon（如在运行）** —— 见下文「app-server daemon」
 
 ### “立即生效”具体指什么
 
@@ -212,7 +213,22 @@ provider 热切换。参见 [session-scoped ModelClient](https://github.com/open
 `base_url` 在进程启动时读入内存后就固化了，新一轮对话也不会重读 `config.toml`（进程也不持有该文件的 fd，读完即关）。
 
 向进程发送 `SIGHUP` 也不是 reload：App Server 把它当作优雅关闭信号。
-`cx` 不会自动杀进程或向另一个终端注入按键。
+`cx` 不会杀用户自己启动的 codex 进程，也不会向另一个终端注入按键（app-server daemon 例外，见下节）。
+
+### app-server daemon
+
+新版 Codex（实测 0.177.4）的交互 TUI 不再自己请求模型，而是连到一个常驻的
+`codex app-server --managed-daemon` 进程，由它发请求。这个 daemon 的
+`OPENAI_API_KEY` 来自**它启动时的环境变量**，之后改 `config.toml` / `auth.json`
+都不会刷新。若不重启，切换后的组合会变成「新 profile 的 `base_url` + 旧 profile 的 key」，
+TUI 报 `Invalid token`，而 `codex exec`（不走 daemon）却正常，非常难排查。
+
+因此 `cx use`（以及修改当前 profile 的 `cx edit`）在发现 daemon 的 key/base_url
+与目标 profile 不一致时，会带着新 profile 的环境变量执行
+`codex app-server daemon restart`，并校验新 daemon 进程确实拿到了新 key；一致时跳过。
+重启会中断连在 daemon 上、正在进行中的交互 turn，已打开的 TUI 若报错，退出后
+`codex resume` 即可。不想重启时用 `cx use <名称> --no-restart` 或设置
+`CX_NO_DAEMON_RESTART=1`。`cx ps` 会单独显示 daemon 当前使用的 profile。
 
 因此 `cx use` 检测到 Codex 在运行时，会明确区分旧进程和新进程：
 
